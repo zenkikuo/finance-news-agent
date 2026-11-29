@@ -205,6 +205,7 @@ def analyze_taiwan_impact(candidates: list) -> dict:
         "affected_sectors": "N/A",
         "discord_brief": "因AI分析服務異常，本次未能對財經快訊進行深度解讀。請人工確認最新市場動態。",
         "voice_script": "AI分析服務暫時中斷，未能生成語音快報。請人工確認市場最新動態。",
+        "is_ai_failure": True, # 新增：標記此分析結果來自於AI服務故障
     }
 
 async def generate_tts(text: str, output_mp3: str):
@@ -248,7 +249,7 @@ def create_video_card(analysis: dict, audio_path: str, output_mp4: str):
 
     now_str = datetime.now(TAIPEI_TZ).strftime("%Y/%m/%d %H:%M 台北時間")
     sentiment = analysis.get("sentiment", "中性觀望")
-    badge_color = (220, 38, 38) if "利多" in sentiment else ((22, 163, 74) if "利空" in sentiment else (202, 138, 4))
+    badge_color = (220, 38, 38) if "利空" in sentiment else ((22, 163, 74) if "利多" in sentiment else (202, 138, 4))
 
     draw.rectangle([70, 120, 1010, 210], fill=badge_color)
     draw.text((100, 140), f"⚡ 全球財經快報｜台股影響：{sentiment}（{'★' * analysis.get('max_score', 0)}）", fill=(255, 255, 255), font=font_tag)
@@ -283,40 +284,24 @@ def create_video_card(analysis: dict, audio_path: str, output_mp4: str):
     ]
     subprocess.run(cmd, check=True)
 
-def main():
-    print("🔍 開始巡檢 Reuters / AP News / 新浪財經 最新快訊...", flush=True)
-    seen_list = load_seen()
-    seen_ids = set(seen_list)
-
-    candidates = fetch_rss_candidates(seen_ids)
-    if not candidates:
-        print("☕ 目前無符合關鍵字之未讀財經快訊。", flush=True)
-        return
-
-    print(f"📥 抓到 {len(candidates)} 則關鍵字候選新聞，送交 AI 評估對台股影響力...", flush=True)
-    analysis = analyze_taiwan_impact(candidates)
-
-    # 只有當 AI 分析成功判斷為有任何影響（即使未達4星門檻）時，才將這些新聞標記為已讀
-    if analysis.get("has_major_news") or analysis.get("max_score", 0) > 0:
-        for c in candidates:
-            seen_list.append(c["uid"])
-        save_seen(seen_list)
+# 新增：將 Discord 推播邏輯提取為獨立函數
+def push_discord_notification(analysis: dict, candidates_for_links: list, is_ai_failure_mode: bool):
+    sources_links = ""
+    if is_ai_failure_mode:
+        sources_links = "• 暫無原始新聞連結，請查閱日報。"
     else:
-        print("💡 AI 分析失敗或未偵測到重大快訊，此次候選新聞 UID 不寫入已讀列表，以便未來重新評估。", flush=True)
-
-    if not analysis.get("has_major_news") or analysis.get("max_score", 0) < 4:
-        print(f"📉 最高影響評分為 {analysis.get('max_score', 0)} 星（未達 4 星門檻），靜默略過推播。", flush=True)
-        return
-
-    print(f"🚨 偵測到 {analysis['max_score']} 星重大財經事件！準備推播 Discord...", flush=True)
-    indices = analysis.get("relevant_indices", []) # 預設為空列表，由後續邏輯處理
-    # 如果 AI 未提供相關新聞編號，則預設推送前三則候選新聞
-    selected = [candidates[i] for i in indices if isinstance(i, int) and 0 <= i < len(candidates)]
-    if not selected:
-        print("⚠️ AI 未提供相關新聞編號，將預設推送前三則候選新聞。", flush=True)
-        selected = candidates[:3]
-
-    sources_links = "\n".join([f"• [{c['source']}] [{c['title']}](<{c['link']}>)" for c in selected[:4]])
+        indices = analysis.get("relevant_indices", [])
+        selected = [candidates_for_links[i] for i in indices if isinstance(i, int) and 0 <= i < len(candidates_for_links)]
+        if not selected:
+            # 若 AI 未提供具體相關新聞編號，則預設推送前三則候選新聞
+            if candidates_for_links: # 僅在有候選新聞時才嘗試預設選取
+                selected = candidates_for_links[:3]
+                print("⚠️ AI 未提供相關新聞編號，將預設推送前三則候選新聞。", flush=True)
+            else:
+                selected = []
+        sources_links = "\n".join([f"• [{c['source']}] [{c['title']}](<{c['link']}>)" for c in selected[:4]])
+        if not sources_links:
+            sources_links = "• 暫無原始新聞連結，請查閱日報。"
 
     msg = (
         f"🚨 **【{analysis['max_score']}★ 全球財經快報】{analysis['headline']}**\n"
@@ -331,20 +316,63 @@ def main():
     except requests.exceptions.RequestException as discord_text_err:
         print(f"❌ Discord 文字快報推送失敗: {discord_text_err}", flush=True)
 
-    try:
-        audio_file = "finance_voice.mp3"
-        video_file = "finance_brief.mp4"
-        asyncio.run(generate_tts(analysis["voice_script"], audio_file))
-        create_video_card(analysis, audio_file, video_file)
-        with open(video_file, "rb") as vf:
-            requests.post(
-                DISCORD_WEBHOOK,
-                files={"file": ("finance_brief.mp4", vf, "video/mp4")},
-                timeout=30
-            ).raise_for_status()
-        print("✅ 重大財經快報與短影音皆已成功推送至 Discord！", flush=True)
-    except Exception as tts_err:
-        print(f"⚠️ 語音短影音生成受限（已自動降級為純文字快報送達 Discord）: {tts_err}", flush=True)
+    # 只有在非 AI 服務故障模式下才嘗試生成語音短影音
+    if not is_ai_failure_mode:
+        try:
+            audio_file = "finance_voice.mp3"
+            video_file = "finance_brief.mp4"
+            asyncio.run(generate_tts(analysis["voice_script"], audio_file))
+            create_video_card(analysis, audio_file, video_file)
+            with open(video_file, "rb") as vf:
+                requests.post(
+                    DISCORD_WEBHOOK,
+                    files={"file": ("finance_brief.mp4", vf, "video/mp4")},
+                    timeout=30
+                ).raise_for_status()
+            print("✅ 重大財經快報與短影音皆已成功推送至 Discord！", flush=True)
+        except Exception as tts_err:
+            print(f"⚠️ 語音短影音生成受限（已自動降級為純文字快報送達 Discord）: {tts_err}", flush=True)
+    else:
+        print("ℹ️ AI 分析服務異常，不生成語音短影音。", flush=True)
+
+def main():
+    print("🔍 開始巡檢 Reuters / AP News / 新浪財經 最新快訊...", flush=True)
+    seen_list = load_seen()
+    seen_ids = set(seen_list)
+
+    candidates = fetch_rss_candidates(seen_ids)
+    if not candidates:
+        print("☕ 目前無符合關鍵字之未讀財經快訊。", flush=True)
+        return
+
+    print(f"📥 抓到 {len(candidates)} 則關鍵字候選新聞，送交 AI 評估對台股影響力...", flush=True)
+    analysis = analyze_taiwan_impact(candidates)
+
+    # 優先處理 AI 服務故障的情況
+    if analysis.get("is_ai_failure", False):
+        print("🚨 AI 分析服務異常，將發送警告訊息至 Discord。", flush=True)
+        push_discord_notification(analysis, candidates, is_ai_failure_mode=True)
+        return
+
+    # 如果 AI 成功運行，則根據評分決定是否寫入已讀列表
+    # 只有當 AI 分析出至少有 "某種" 影響（評分大於 0）時，才將這些新聞標記為已讀
+    if analysis.get("max_score", 0) > 0:
+        for c in candidates:
+            seen_list.append(c["uid"])
+        save_seen(seen_list)
+        print("✅ 相關候選新聞 UID 已寫入已讀列表。", flush=True)
+    else:
+        print("💡 AI 分析未偵測到任何影響 (最高評分 0 星)，此次候選新聞 UID 不寫入已讀列表，以便未來重新評估。", flush=True)
+
+    # 檢查是否達到推播門檻（4 星）
+    if analysis.get("max_score", 0) < 4:
+        print(f"📉 最高影響評分為 {analysis.get('max_score', 0)} 星（未達 4 星門檻），靜默略過推播。", flush=True)
+        return # 如果評分過低且 AI 沒有故障，則靜默退出
+
+    # 如果執行到此處，表示 AI 成功偵測到 4 星或更高評分的重大事件
+    print(f"🚨 偵測到 {analysis['max_score']} 星重大財經事件！準備推播 Discord...", flush=True)
+    push_discord_notification(analysis, candidates, is_ai_failure_mode=False)
+
 
 if __name__ == "__main__":
     main()
